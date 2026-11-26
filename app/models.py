@@ -141,6 +141,67 @@ class RehearsalResult(BaseModel):
     diagnostics: Optional[dict] = None
 
 
+class ScreenScene(BaseModel):
+    """一屏的画面记录：看到的页号，或“正在换页”（二选一）。"""
+
+    page: Optional[int] = Field(
+        None, ge=1, le=MAX_PAGES, description="该屏正在显示的页号；正在换页则不填"
+    )
+    turning: bool = Field(False, description="该屏是否正在换页（不可读）")
+
+    @model_validator(mode="after")
+    def _validate(self) -> "ScreenScene":
+        if self.turning and self.page is not None:
+            raise ValueError("正在换页的屏不填页号")
+        if not self.turning and self.page is None:
+            raise ValueError("每屏必须填页号或选择正在换页")
+        return self
+
+
+class SceneRecord(BaseModel):
+    """一条两屏画面记录（不填拍号与口令）。"""
+
+    a: ScreenScene = Field(..., description="A 屏画面")
+    b: ScreenScene = Field(..., description="B 屏画面")
+
+
+class RecoverRequest(BaseModel):
+    """掉线找回输入：按先后录入的 2~6 条两屏画面记录。
+
+    整段记录中间至多漏记一拍（相邻记录之间至多空一拍）。
+    """
+
+    scenes: list[SceneRecord] = Field(
+        ..., min_length=2, max_length=6, description="按时间先后排列的两屏画面记录"
+    )
+
+
+class RecoverCandidate(BaseModel):
+    """一个吻合的候选位置：结束拍 + 已选口令（分岔前口令为空）。"""
+
+    beat: int = Field(..., description="最后一条记录对应的全局拍号（结束拍）")
+    section: str = Field(..., description="结束拍所属段落：shared / repeat / coda")
+    command: Optional[Command] = Field(
+        None, description="走到该拍时已选的口令；分岔首拍之前为 null"
+    )
+    is_fork_beat: bool
+    is_final_beat: bool = Field(..., description="是否为该路线的末拍")
+
+
+class RecoverResult(BaseModel):
+    """掉线找回返回：候选清单 + （唯一候选且未到末拍时）续走会话。"""
+
+    rehearsal_id: str
+    candidates: list[RecoverCandidate]
+    resumed: bool = Field(..., description="是否已建续走会话")
+    session_id: Optional[str] = Field(None, description="续走会话号（未建则为 null）")
+    reason: Optional[str] = Field(None, description="未建续走会话的原因")
+    resume_state: Optional[dict] = Field(
+        None,
+        description="续走起点：结束拍、下一拍、两屏状态（含在途换页的目标页与剩余拍数）",
+    )
+
+
 class StepResult(BaseModel):
     """逐拍试走单拍返回。"""
 

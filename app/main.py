@@ -1,4 +1,4 @@
-"""FastAPI 入口：创建试排、逐拍试走。
+"""FastAPI 入口：创建试排、逐拍试走、掉线找回续走。
 
 启动后访问 /docs 可直接在 Swagger 表单里填参数调试。
 """
@@ -20,11 +20,15 @@ from .engine import (
 from .models import (
     BeatView,
     Command,
+    RecoverCandidate,
+    RecoverRequest,
+    RecoverResult,
     RehearsalCreate,
     RehearsalResult,
     RoutePlan,
     StepResult,
 )
+from .recovery import find_candidates, state_at_end_of_beat
 from . import store
 
 app = FastAPI(
@@ -34,8 +38,9 @@ app = FastAPI(
         "或 coda（接尾声）口令；口令之前两条路线必须共用换页指令。"
         "一次只换一屏，换页期间该屏不可读，新页从换完后的下一拍起可见，"
         "换页不可中断。全场最多 8 页，每条路线至多 24 拍。"
+        "试走终端掉线后可用 /rehearsals/{id}/recover 按画面记录找回续走。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -130,6 +135,59 @@ def create_session(rid: str):
         fork_beat=plan["fork_beat"],
         awaiting_command_at_beat=plan["fork_beat"],
     )
+
+
+@app.post(
+    "/rehearsals/{rid}/recover",
+    response_model=RecoverResult,
+    summary="掉线找回：按 2~6 条两屏画面记录定位结束拍与口令，唯一候选且未到末拍时建续走会话",
+)
+def recover_session(rid: str, req: RecoverRequest):
+    try:
+        rec = store.get_rehearsal(rid)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="试排不存在")
+
+    plan = rec["plan"]
+    candidates = find_candidates(plan, req.scenes)
+    result = RecoverResult(
+        rehearsal_id=rid,
+        candidates=[RecoverCandidate(**c) for c in candidates],
+        resumed=False,
+        session_id=None,
+        reason=None,
+        resume_state=None,
+    )
+
+    if not candidates:
+        result.reason = "没有吻合的画面序列，请核对记录（每屏填页号或选正在换页，中间至多漏记一拍）"
+        return result
+    if len(candidates) > 1:
+        result.reason = (
+            f"有 {len(candidates)} 个吻合的结束位置，无法唯一确定，未建续走会话"
+        )
+        return result
+
+    cand = candidates[0]
+    if cand["is_final_beat"]:
+        result.reason = (
+            f"唯一候选是第 {cand['beat']} 拍，已到该路线末拍，试走已结束，无需续走"
+        )
+        return result
+
+    durations = {int(p): d for p, d in rec["payload"].durations.items()}
+    state = state_at_end_of_beat(plan, durations, cand["beat"], cand["command"])
+    sid = store.create_resume_session(rid, cand["beat"], state, cand["command"])
+    result.resumed = True
+    result.session_id = sid
+    result.resume_state = {
+        "beat": cand["beat"],
+        "command": cand["command"],
+        "next_beat": cand["beat"] + 1,
+        "screen_a": screen_snapshot(state, "A"),
+        "screen_b": screen_snapshot(state, "B"),
+    }
+    return result
 
 
 @app.post(
@@ -271,6 +329,7 @@ def get_session(sid: str):
         "fork_beat": sess["plan"]["fork_beat"],
         "command": sess["command"],
         "finished": sess["finished"],
+        "resumed_from_beat": sess["resumed_from_beat"],
         "history": sess["history"],
     }
 
